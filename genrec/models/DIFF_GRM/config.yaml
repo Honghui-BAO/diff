@@ -25,7 +25,7 @@ norm_eps: 1e-5          # 建议: RMSNorm=1e-6, LayerNorm=1e-5
 share_decoder_output_embedding: true   # 使用共享embedding dot-product，false时回退到独立Linear
 
 # ─── 新增：要在验证/测试阶段跑的 beam 模式 ─────────────────────
-beam_search_modes: ["confidence", "random"]   # 顺序决定日志展示顺序
+beam_search_modes: ["confidence", "random", "iterative", "iterative_simple"]   # 顺序决定日志展示顺序
 # 如果只想偶尔跑 random，把它删掉即可
 
 # ─── 新增：random-beam 的采样超参（示例） ────────────────────
@@ -123,6 +123,10 @@ warmup_steps: 10000
 epochs: 200
 max_grad_norm: 1.0
 label_smoothing: 0.1
+
+# Iterative Denoising Configuration
+codes_per_step: 1  # 每步更新的codes数量，None表示基于置信度阈值
+confidence_threshold: 0.5  # 置信度阈值（当codes_per_step为None时使用）
 
 
 # Evaluation

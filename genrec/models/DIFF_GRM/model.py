@@ -1022,7 +1022,7 @@ class DIFF_GRM(AbstractModel):
         Args:
             batch: 包含encoder输入的批次数据
             n_return_sequences: 返回序列数量
-            mode: "confidence" 或 "random"
+            mode: "confidence", "random", "iterative" 或 "iterative_simple"
         
         Returns:
             generated_sequences: [B, top_k_final, n_digit]
@@ -1038,6 +1038,15 @@ class DIFF_GRM(AbstractModel):
             with torch.no_grad():
                 encoder_outputs = self.forward(batch, return_loss=False)
                 encoder_hidden = encoder_outputs.hidden_states
+
+                # 路由：简单迭代去噪方案（基于LLADA_REVISED）
+                if mode in ("iterative", "iterative_simple"):
+                    generated_sequences = self._iterative_denoising_generate(
+                        encoder_hidden=encoder_hidden,
+                        n_return_sequences=n_return_sequences,
+                        mode=mode
+                    )
+                    return generated_sequences
 
                 # 路由：原生4步 / 随机
                 if mode in ("confidence", "random"):
@@ -1095,6 +1104,151 @@ class DIFF_GRM(AbstractModel):
             # 恢复原始训练状态，避免影响后续训练
             if was_training:
                 self.train()
+
+    def _iterative_denoising_generate(self, encoder_hidden, n_return_sequences=1, mode="iterative"):
+        """
+        基于LLADA_REVISED的简单迭代去噪推理方案
+        
+        Args:
+            encoder_hidden: encoder输出 [B, seq_len, emb_dim]
+            n_return_sequences: 返回序列数量
+            mode: "iterative" 或 "iterative_simple"
+        
+        Returns:
+            generated_sequences: [B, n_return_sequences, n_digit]
+        """
+        device = encoder_hidden.device
+        batch_size = encoder_hidden.size(0)
+        
+        # 配置参数
+        codes_per_step = self.config.get('codes_per_step', 1)  # 每步更新的codes数量
+        temperature = self.config.get('temperature', 0.07)
+        
+        print(f"[ITERATIVE] Using codes_per_step={codes_per_step}, temperature={temperature}")
+        
+        # 初始化：所有位置都是MASK
+        MASK_ID = -1  # 使用-1作为MASK token
+        current_codes = torch.full(
+            (batch_size, self.n_digit),
+            MASK_ID,
+            device=device,
+            dtype=torch.long
+        )
+        
+        # 迭代去噪过程
+        step = 0
+        while (current_codes == MASK_ID).any():
+            step += 1
+            print(f"[ITERATIVE] Step {step}: masks {(current_codes == MASK_ID).sum().item()}")
+            
+            # 构建decoder输入
+            decoder_input = torch.clamp(current_codes, min=0)  # 将MASK转为0
+            mask_positions = (current_codes == MASK_ID).float()
+            
+            # 构建batch
+            batch_dict = {
+                'decoder_input_ids': decoder_input,
+                'encoder_hidden': encoder_hidden,
+                'mask_positions': mask_positions
+            }
+            
+            # 前向传播获取所有位置的logits
+            outputs = self.forward_decoder_only(batch_dict, digit=None, use_cache=False)
+            all_logits = outputs.logits  # [B, n_digit, codebook_size]
+            
+            # 计算概率和置信度
+            all_probs = F.softmax(all_logits / temperature, dim=-1)
+            confidence_scores = all_probs.max(dim=-1).values  # [B, n_digit]
+            
+            # 只考虑被掩码的位置
+            masked_confidence = confidence_scores * mask_positions
+            masked_confidence = masked_confidence + (1 - mask_positions) * (-1e9)
+            
+            # 选择要更新的位置
+            if codes_per_step is not None:
+                # 固定数量：每步更新codes_per_step个位置
+                num_to_update = min(codes_per_step, (current_codes == MASK_ID).sum().item())
+                if num_to_update == 0:
+                    break
+                    
+                # 选择置信度最高的位置
+                _, top_positions = masked_confidence.topk(num_to_update, dim=-1)
+                
+                # 更新选中的位置
+                for b in range(batch_size):
+                    for pos in top_positions[b]:
+                        if current_codes[b, pos] == MASK_ID:  # 确保是MASK位置
+                            # 选择该位置概率最高的token
+                            best_token = all_probs[b, pos].argmax().item()
+                            current_codes[b, pos] = best_token
+            else:
+                # 动态数量：基于置信度阈值
+                confidence_threshold = 0.5
+                high_conf_mask = (masked_confidence > confidence_threshold) & (current_codes == MASK_ID)
+                
+                if high_conf_mask.any():
+                    # 更新高置信度位置
+                    for b in range(batch_size):
+                        for d in range(self.n_digit):
+                            if high_conf_mask[b, d]:
+                                best_token = all_probs[b, d].argmax().item()
+                                current_codes[b, d] = best_token
+                else:
+                    # 如果没有高置信度位置，选择最置信的一个
+                    best_pos = masked_confidence.argmax(dim=-1)
+                    for b in range(batch_size):
+                        if current_codes[b, best_pos[b]] == MASK_ID:
+                            best_token = all_probs[b, best_pos[b]].argmax().item()
+                            current_codes[b, best_pos[b]] = best_token
+            
+            # 检查是否还有MASK位置
+            if not (current_codes == MASK_ID).any():
+                print(f"[ITERATIVE] All positions filled at step {step}")
+                break
+                
+            # 防止无限循环
+            if step >= self.n_digit * 2:
+                print(f"[ITERATIVE] Max steps reached, filling remaining with random")
+                remaining_mask = (current_codes == MASK_ID)
+                if remaining_mask.any():
+                    # 随机填充剩余位置
+                    for b in range(batch_size):
+                        for d in range(self.n_digit):
+                            if current_codes[b, d] == MASK_ID:
+                                random_token = torch.randint(0, self.codebook_size, (1,), device=device).item()
+                                current_codes[b, d] = random_token
+                break
+        
+        print(f"[ITERATIVE] Completed in {step} steps")
+        
+        # 转换为item IDs（如果需要）
+        if hasattr(self.tokenizer, 'codebooks_to_item_id'):
+            # 检查生成的序列是否合法
+            valid_sequences = []
+            for b in range(batch_size):
+                seq = current_codes[b].tolist()
+                item_id = self.tokenizer.codebooks_to_item_id(seq)
+                if item_id is not None:
+                    valid_sequences.append(seq)
+                else:
+                    # 如果序列不合法，使用第一个合法序列或随机序列
+                    if valid_sequences:
+                        valid_sequences.append(valid_sequences[0])
+                    else:
+                        # 生成随机合法序列
+                        random_seq = torch.randint(0, self.codebook_size, (self.n_digit,), device=device).tolist()
+                        valid_sequences.append(random_seq)
+            
+            current_codes = torch.tensor(valid_sequences, device=device)
+        
+        # 扩展为n_return_sequences个候选
+        if n_return_sequences > 1:
+            # 简单策略：重复当前序列
+            expanded_codes = current_codes.unsqueeze(1).repeat(1, n_return_sequences, 1)
+        else:
+            expanded_codes = current_codes.unsqueeze(1)
+        
+        return expanded_codes
 
     def _init_weights(self, module):
         """Initialize the weights"""
